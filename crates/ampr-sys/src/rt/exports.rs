@@ -1633,6 +1633,31 @@ mod mem_report {
             }
             None => prx[..ZLIB_PRX.len()].copy_from_slice(ZLIB_PRX),
         }
+        // `file=`: the test blocks (ZBENCH_PATH without it); `prot=` and
+        // `mtype=` (decimal): how the direct memory is mapped, CPU and GPU
+        // read and write (51) and type 0 without them.
+        let mut path = [0u8; 256];
+        match bench_args::param(q, b"file").map(|raw| bench_args::url_decode(raw, &mut path)) {
+            Some(Some(n)) if n > 0 && path[0] == b'/' && n < path.len() => path[n] = 0,
+            Some(_) => {
+                out.s(b"zbench: file= must be an absolute path\n");
+                return;
+            }
+            None => path[..ZBENCH_PATH.len()].copy_from_slice(ZBENCH_PATH),
+        }
+        let num = |key: &[u8], default: u32| -> u32 {
+            let Some(v) = bench_args::param(q, key) else { return default };
+            let mut n = 0u32;
+            for &c in v {
+                if !c.is_ascii_digit() {
+                    return default;
+                }
+                n = n.saturating_mul(10).saturating_add((c - b'0') as u32);
+            }
+            n
+        };
+        let prot = num(b"prot", 0x33) as c_int;
+        let mtype = num(b"mtype", 0) as c_int;
         let t_load = monotonic_ns();
         // Direct memory (4 MiB, CPU read and write): the test file, each block
         // copied to a 4 KiB boundary, the outputs and the library's work
@@ -1659,14 +1684,14 @@ mod mem_report {
         let ioctl = unsafe { crate::rt::sys::resolve_kernel::<IoctlFn>(c"ioctl") };
         let end = unsafe { crate::rt::sys::real_get_direct_memory_size() } as off_t;
         let mut dm_phys: off_t = -1;
-        let rc = unsafe { alloc_dm(0, end, dm_len, 64 * KIB, 0, &mut dm_phys) };
-        out.s(b"zbench direct alloc rc=").x(rc as u32).s(b"\n");
+        let rc = unsafe { alloc_dm(0, end, dm_len, 64 * KIB, mtype, &mut dm_phys) };
+        out.s(b"zbench direct alloc mtype=").u(mtype as u64).s(b" rc=").x(rc as u32).s(b"\n");
         if rc != 0 {
             return;
         }
         let mut dm_addr: *mut c_void = core::ptr::null_mut();
-        let rc = unsafe { super::super::sys::sceKernelMapDirectMemory(&mut dm_addr, dm_len, 0x3, 0, dm_phys, 64 * KIB) };
-        out.s(b"zbench direct map rc=").x(rc as u32).s(b"\n");
+        let rc = unsafe { super::super::sys::sceKernelMapDirectMemory(&mut dm_addr, dm_len, prot, 0, dm_phys, 64 * KIB) };
+        out.s(b"zbench direct map prot=").x(prot as u32).s(b" rc=").x(rc as u32).s(b"\n");
         if rc != 0 {
             let _ = unsafe { release_dm(dm_phys, dm_len) };
             return;
@@ -1683,7 +1708,7 @@ mod mem_report {
         };
         let work_bytes = dm_len - file_cap - src_cap - out_bytes;
         out.s(b"zbench work_bytes=").u(work_bytes as u64).s(b"\n");
-        let fd = unsafe { real_posix_open(ZBENCH_PATH.as_ptr().cast(), 0, 0) };
+        let fd = unsafe { real_posix_open(path.as_ptr().cast(), 0, 0) };
         let mut len = 0usize;
         if fd >= 0 {
             loop {
@@ -1698,7 +1723,7 @@ mod mem_report {
             }
             let _ = unsafe { real_physical_close(fd) };
         } else {
-            out.s(b"zbench: open /data/ampr_zbench.bin error rc=").x(sce_errno(errno()) as u32).s(b"\n");
+            out.s(b"zbench: open error rc=").x(sce_errno(errno()) as u32).s(b"\n");
         }
         let bytes = unsafe { core::slice::from_raw_parts(file, len) };
         let mut blocks: [ZBlock; 64] = core::array::from_fn(|_| ZBlock { kind: 0, raw: 0, stored: 0, crc: 0, off: 0 });
@@ -1859,21 +1884,28 @@ mod mem_report {
             o.s(b" head=").x(u32::from_be_bytes([h[0], h[1], h[2], h[3]])).x(u32::from_be_bytes([h[4], h[5], h[6], h[7]]));
         };
 
-        // 1. Each block once: is the output right?
-        let mut good = [0u32; 2];
-        let mut bad = [0u32; 2];
+        // 1. Each block once: is the output right? `nz`: the output's non-zero
+        // bytes (0: the device wrote nothing there).
+        let mut passed = [false; 64];
+        let mut accepted: Option<usize> = None;
+        let (mut good, mut bad) = (0u64, 0u64);
         let mut shown = 0;
         for (i, b) in blocks[..nblocks].iter().enumerate() {
             unsafe { core::ptr::write_bytes(outs, 0, 0x10000) };
             let r = one(unsafe { src.add(b.off) }, b.stored, b.raw, outs);
             let crc_ok = r.rc == 0 && r.olen == b.raw && crc_of(r.olen) == b.crc;
             let ok = crc_ok && r.status == 0;
-            let k = (b.kind as usize).min(1);
-            if ok { good[k] += 1 } else { bad[k] += 1 }
+            passed[i] = ok;
+            if r.rc == 0 && accepted.is_none() {
+                accepted = Some(i);
+            }
+            if ok { good += 1 } else { bad += 1 }
+            let nz = unsafe { core::slice::from_raw_parts(outs, 0x10000) }.iter().filter(|&&c| c != 0).count();
             out.s(b"zbench check block=").u(i as u64).s(b" kind=").u(b.kind as u64)
                 .s(b" rc=").x(r.rc as u32).s(b" status=").x(r.status as u32)
                 .s(b" out=").u(r.olen as u64).s(b"/").u(b.raw as u64)
-                .s(if crc_ok { &b" crc=ok"[..] } else { &b" crc=bad"[..] }).s(b" us=").u(r.us);
+                .s(if crc_ok { &b" crc=ok"[..] } else { &b" crc=bad"[..] }).s(b" us=").u(r.us)
+                .s(b" nz=").u(nz as u64);
             head_of(out);
             out.s(b"\n");
             if r.rc == 0 && shown < 2 {
@@ -1885,15 +1917,14 @@ mod mem_report {
                 out.s(b"\n");
             }
         }
-        out.s(b"zbench check zlib ok=").u(good[0] as u64).s(b" bad=").u(bad[0] as u64)
-            .s(b" raw_deflate ok=").u(good[1] as u64).s(b" bad=").u(bad[1] as u64).s(b"\n");
+        out.s(b"zbench check ok=").u(good).s(b" bad=").u(bad).s(b"\n");
 
-        // 2. The first raw-deflate block at offsets from a 4 KiB boundary:
-        // which source alignments the device takes.
+        // 2. The first block the device took, at offsets from a 4 KiB
+        // boundary: which source alignments it takes.
         let probe = (src_used + 0xfff) & !0xfff;
-        if let Some(b) = blocks[..nblocks].iter().find(|b| b.kind == 1) {
+        if let Some(b) = accepted.map(|i| &blocks[i]) {
             if probe + 0x1000 + b.stored as usize <= src_cap {
-                for shift in [0usize, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+                for shift in [0usize, 1, 8, 16, 64, 2048] {
                     let p = unsafe { src.add(probe + shift) };
                     unsafe { core::ptr::copy_nonoverlapping(src.add(b.off), p, b.stored as usize) };
                     unsafe { core::ptr::write_bytes(outs, 0, 0x10000) };
@@ -1906,11 +1937,10 @@ mod mem_report {
             }
         }
 
-        let kind = if good[0] >= good[1] { 0 } else { 1 };
         let usable: [usize; 64] = core::array::from_fn(|i| i);
         let pick: &[usize] = &usable[..nblocks];
-        let usable_blocks = || pick.iter().map(|&i| &blocks[i]).filter(|b| b.kind == kind);
-        if usable_blocks().next().is_none() || (good[0] == 0 && good[1] == 0) {
+        let usable_blocks = || pick.iter().filter(|&&i| passed[i]).map(|&i| &blocks[i]);
+        if usable_blocks().next().is_none() {
             out.s(b"zbench: no block inflated right; no speed test\n");
         } else {
             // 3. One request at a time for ZBENCH_NS.

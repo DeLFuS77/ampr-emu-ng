@@ -1635,23 +1635,61 @@ mod mem_report {
             None => prx[..ZLIB_PRX.len()].copy_from_slice(ZLIB_PRX),
         }
         let t_load = monotonic_ns();
-        // Three scratch buffers: the file (1 MiB), the outputs, and the
-        // library's work memory, as large as the index ledger gives (1 MiB
-        // down to 64 KiB).
+        // The library's work memory, its inputs and outputs: direct memory
+        // first (2 MiB, physically backed, as a device that reads and writes
+        // memory itself may need; type 0, CPU read and write), else three
+        // scratch buffers from the index ledger.
         let file_cap = MIB;
         let out_bytes = ZBENCH_DEPTH * 0x10000;
         let tag = c"zbench".as_ptr();
-        let buf = unsafe { index_scratch_alloc(file_cap, 16 * KIB, tag) } as *mut u8;
-        let outs = unsafe { index_scratch_alloc(out_bytes, 16 * KIB, tag) } as *mut u8;
-        let mut work_bytes = MIB;
-        let mut work = core::ptr::null_mut::<u8>();
-        while work.is_null() && work_bytes >= 64 * KIB {
-            work = unsafe { index_scratch_alloc(work_bytes, 16 * KIB, tag) } as *mut u8;
-            if work.is_null() {
-                work_bytes /= 2;
+        type AllocDmFn = unsafe extern "C" fn(off_t, off_t, usize, usize, c_int, *mut off_t) -> c_int;
+        type ReleaseDmFn = unsafe extern "C" fn(off_t, usize) -> c_int;
+        type MunmapFn = unsafe extern "C" fn(*mut c_void, usize) -> c_int;
+        let dm_len = 2 * MIB;
+        let mut dm_phys: off_t = -1;
+        let mut dm_addr: *mut c_void = core::ptr::null_mut();
+        let alloc_dm = unsafe { crate::rt::sys::resolve_kernel::<AllocDmFn>(c"sceKernelAllocateDirectMemory") };
+        let release_dm = unsafe { crate::rt::sys::resolve_kernel::<ReleaseDmFn>(c"sceKernelReleaseDirectMemory") };
+        let munmap = unsafe { crate::rt::sys::resolve_kernel::<MunmapFn>(c"sceKernelMunmap") };
+        if let (Some(alloc_dm), Some(_), Some(_)) = (alloc_dm, release_dm, munmap) {
+            let end = unsafe { crate::rt::sys::real_get_direct_memory_size() } as off_t;
+            let rc = unsafe { alloc_dm(0, end, dm_len, 64 * KIB, 0, &mut dm_phys) };
+            out.s(b"zbench direct alloc rc=0x").x(rc as u32).s(b"\n");
+            if rc == 0 {
+                let rc = unsafe {
+                    super::super::sys::sceKernelMapDirectMemory(&mut dm_addr, dm_len, 0x3, 0, dm_phys, 64 * KIB)
+                };
+                out.s(b"zbench direct map rc=0x").x(rc as u32).s(b"\n");
+                if rc != 0 {
+                    dm_addr = core::ptr::null_mut();
+                    let _ = unsafe { release_dm.unwrap()(dm_phys, dm_len) };
+                    dm_phys = -1;
+                }
             }
         }
+        let direct = !dm_addr.is_null();
+        let (buf, outs, work, work_bytes) = if direct {
+            let b = dm_addr as *mut u8;
+            unsafe { (b, b.add(file_cap), b.add(file_cap + out_bytes), dm_len - file_cap - out_bytes) }
+        } else {
+            let buf = unsafe { index_scratch_alloc(file_cap, 16 * KIB, tag) } as *mut u8;
+            let outs = unsafe { index_scratch_alloc(out_bytes, 16 * KIB, tag) } as *mut u8;
+            let mut work_bytes = MIB;
+            let mut work = core::ptr::null_mut::<u8>();
+            while work.is_null() && work_bytes >= 64 * KIB {
+                work = unsafe { index_scratch_alloc(work_bytes, 16 * KIB, tag) } as *mut u8;
+                if work.is_null() {
+                    work_bytes /= 2;
+                }
+            }
+            (buf, outs, work, work_bytes)
+        };
         let free_all = || unsafe {
+            if direct {
+                let _ = munmap.unwrap()(dm_addr, dm_len);
+                let _ = release_dm.unwrap()(dm_phys, dm_len);
+                return;
+            }
             for p in [buf, outs, work] {
                 if !p.is_null() {
                     index_free(p.cast(), tag);
@@ -1664,7 +1702,8 @@ mod mem_report {
             free_all();
             return;
         }
-        out.s(b"zbench work_bytes=").u(work_bytes as u64).s(b"\n");
+        out.s(b"zbench memory=").s(if direct { &b"direct"[..] } else { &b"scratch"[..] })
+            .s(b" work_bytes=").u(work_bytes as u64).s(b"\n");
         let file = buf;
         let fd = unsafe { real_posix_open(ZBENCH_PATH.as_ptr().cast(), 0, 0) };
         let mut len = 0usize;

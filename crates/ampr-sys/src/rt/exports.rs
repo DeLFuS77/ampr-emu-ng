@@ -1550,6 +1550,281 @@ mod mem_report {
         }
     }
 
+    // ---- /zbench: the system's zlib device ----------------------------------
+    //
+    // Research probe (debug build only): does /dev/sce_zlib, reached through
+    // the system's libSceZlib.sprx, inflate correctly, and how fast? The test
+    // blocks come from ZBENCH_PATH, written on a PC: "ZB01", a u32 count,
+    // then per block a u32 kind (0 zlib with header, 1 raw deflate), u32 raw
+    // length, u32 stored length, u32 CRC-32 of the raw bytes, and the stored
+    // bytes. libSceZlib (PS4 API): Initialize(work, len), Inflate(src,
+    // src_len, dst, dst_len <= 64 KiB and a multiple of 2 KiB, &id) returns at
+    // once, WaitForDone(&id, timeout or null) gives the id of a finished
+    // request, GetResult(id, &out_len, &status).
+
+    const ZBENCH_PATH: &[u8] = b"/data/ampr_zbench.bin\0";
+    const ZLIB_PRX: &[u8] = b"/system/common/lib/libSceZlib.sprx\0";
+    const ZBENCH_DEPTH: usize = 8;
+    const ZBENCH_NS: u64 = 2_000_000_000;
+
+    type LoadStartFn = unsafe extern "C" fn(
+        *const core::ffi::c_char,
+        usize,
+        *const c_void,
+        u32,
+        *mut c_void,
+        *mut c_int,
+    ) -> c_int;
+    type ZInitFn = unsafe extern "C" fn(*const c_void, usize) -> c_int;
+    type ZFinFn = unsafe extern "C" fn() -> c_int;
+    type ZInflateFn = unsafe extern "C" fn(*const c_void, u32, *mut c_void, u32, *mut u64) -> c_int;
+    type ZWaitFn = unsafe extern "C" fn(*mut u64, *mut u32) -> c_int;
+    type ZResultFn = unsafe extern "C" fn(u64, *mut u32, *mut c_int) -> c_int;
+
+    struct ZBlock {
+        kind: u32,
+        raw: u32,
+        stored: u32,
+        crc: u32,
+        off: usize,
+    }
+
+    unsafe fn sym(lib: c_int, name: &[u8]) -> *mut c_void {
+        let mut p = core::ptr::null_mut();
+        if unsafe { super::super::sys::sceKernelDlsym(lib, name.as_ptr().cast(), &mut p) } != 0 {
+            return core::ptr::null_mut();
+        }
+        p
+    }
+
+    fn le32(b: &[u8], at: usize) -> Option<u32> {
+        b.get(at..at + 4).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+    }
+
+    /// Parses the test file into `out`; the number of blocks, or None.
+    fn zbench_parse(b: &[u8], out: &mut [ZBlock; 64]) -> Option<usize> {
+        if b.get(..4)? != b"ZB01" {
+            return None;
+        }
+        let n = (le32(b, 4)? as usize).min(out.len());
+        let mut at = 8;
+        for slot in out.iter_mut().take(n) {
+            let (kind, raw, stored, crc) = (le32(b, at)?, le32(b, at + 4)?, le32(b, at + 8)?, le32(b, at + 12)?);
+            at += 16;
+            if at + stored as usize > b.len() || raw == 0 || raw > 0x10000 {
+                return None;
+            }
+            *slot = ZBlock { kind, raw, stored, crc, off: at };
+            at += stored as usize;
+        }
+        Some(n)
+    }
+
+    unsafe fn zbench(out: &mut Text) {
+        let t_load = monotonic_ns();
+        // The file: at most 4 MiB, into one scratch buffer with the outputs.
+        let file_cap = 4 * MIB;
+        let out_bytes = ZBENCH_DEPTH * 0x10000;
+        let work_bytes = MIB;
+        let total = file_cap + out_bytes + work_bytes;
+        let buf = unsafe { index_scratch_alloc(total, 16 * KIB, c"zbench".as_ptr()) } as *mut u8;
+        if buf.is_null() {
+            out.s(b"zbench: buffer alloc failed\n");
+            return;
+        }
+        let file = buf;
+        let outs = unsafe { buf.add(file_cap) };
+        let work = unsafe { buf.add(file_cap + out_bytes) };
+        let fd = unsafe { real_posix_open(ZBENCH_PATH.as_ptr().cast(), 0, 0) };
+        let mut len = 0usize;
+        if fd >= 0 {
+            loop {
+                let n = unsafe { real_physical_pread(fd, file.add(len).cast(), file_cap - len, len as off_t) };
+                if n <= 0 {
+                    break;
+                }
+                len += n as usize;
+                if len == file_cap {
+                    break;
+                }
+            }
+            let _ = unsafe { real_physical_close(fd) };
+        } else {
+            out.s(b"zbench: open /data/ampr_zbench.bin error rc=").x(sce_errno(errno()) as u32).s(b"\n");
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(file, len) };
+        let mut blocks: [ZBlock; 64] = core::array::from_fn(|_| ZBlock { kind: 0, raw: 0, stored: 0, crc: 0, off: 0 });
+        let Some(nblocks) = zbench_parse(bytes, &mut blocks).filter(|&n| n > 0) else {
+            out.s(b"zbench: no test blocks (").u(len as u64).s(b" bytes read)\n");
+            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            return;
+        };
+        out.s(b"zbench blocks=").u(nblocks as u64).s(b" file_bytes=").u(len as u64).s(b"\n");
+
+        // libSceZlib through libkernel's loader; its exports by NID.
+        let load = unsafe { sym(0x2001, b"sceKernelLoadStartModule\0") };
+        if load.is_null() {
+            out.s(b"zbench: no sceKernelLoadStartModule\n");
+            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            return;
+        }
+        let load: LoadStartFn = unsafe { core::mem::transmute(load) };
+        let lib = unsafe {
+            load(ZLIB_PRX.as_ptr().cast(), 0, core::ptr::null(), 0, core::ptr::null_mut(), core::ptr::null_mut())
+        };
+        out.s(b"zbench load libSceZlib handle=0x").x(lib as u32).s(b" in_us=").u((monotonic_ns() - t_load) / 1000).s(b"\n");
+        let f = unsafe {
+            [
+                sym(lib, b"m1YErdIXCp4\0"),
+                sym(lib, b"6na+Sa-B83w\0"),
+                sym(lib, b"TLar1HULv1Q\0"),
+                sym(lib, b"uB8VlDD4e0s\0"),
+                sym(lib, b"2eDcGHC0YaM\0"),
+            ]
+        };
+        if lib < 0 || f.iter().any(|p| p.is_null()) {
+            out.s(b"zbench: libSceZlib symbols missing\n");
+            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            return;
+        }
+        let (init, fin, inflate, wait, result): (ZInitFn, ZFinFn, ZInflateFn, ZWaitFn, ZResultFn) = unsafe {
+            (
+                core::mem::transmute(f[0]),
+                core::mem::transmute(f[1]),
+                core::mem::transmute(f[2]),
+                core::mem::transmute(f[3]),
+                core::mem::transmute(f[4]),
+            )
+        };
+        let rc = unsafe { init(work.cast(), work_bytes) };
+        out.s(b"zbench init rc=0x").x(rc as u32).s(b"\n");
+        // 0x81120033: already initialized (by the game): use it, do not finalize.
+        let ours = rc == 0;
+        if rc != 0 && rc as u32 != 0x8112_0033 {
+            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            return;
+        }
+
+        // One request: inflate, wait for it, its result; (rc, out_len, status, us).
+        let one = |b: &ZBlock, dst: *mut u8| -> (c_int, u32, c_int, u64) {
+            let t0 = monotonic_ns();
+            let mut id = 0u64;
+            let dst_len = (b.raw + 0x7ff) & !0x7ff;
+            let rc = unsafe { inflate(file.add(b.off).cast(), b.stored, dst.cast(), dst_len, &mut id) };
+            if rc != 0 {
+                return (rc, 0, 0, 0);
+            }
+            let mut done = 0u64;
+            let mut timeout = 2_000_000u32;
+            let rc = unsafe { wait(&mut done, &mut timeout) };
+            if rc != 0 {
+                return (rc, 0, 0, 0);
+            }
+            let (mut olen, mut status) = (0u32, 0 as c_int);
+            let rc = unsafe { result(done, &mut olen, &mut status) };
+            (rc, olen, status, (monotonic_ns() - t0) / 1000)
+        };
+
+        // 1. Each block once: is the output right?
+        let mut good = [0u32; 2];
+        let mut bad = [0u32; 2];
+        for (i, b) in blocks[..nblocks].iter().enumerate() {
+            let (rc, olen, status, us) = one(b, outs);
+            let crc = if rc == 0 && status == 0 && olen == b.raw {
+                ampr_format::crc32_seeded(unsafe { core::slice::from_raw_parts(outs, olen as usize) }, 0)
+            } else {
+                0
+            };
+            let ok = rc == 0 && status == 0 && olen == b.raw && crc == b.crc;
+            let k = (b.kind as usize).min(1);
+            if ok { good[k] += 1 } else { bad[k] += 1 }
+            if i < 4 || !ok {
+                out.s(b"zbench check block=").u(i as u64).s(b" kind=").u(b.kind as u64)
+                    .s(b" rc=0x").x(rc as u32).s(b" status=0x").x(status as u32)
+                    .s(b" out=").u(olen as u64).s(b"/").u(b.raw as u64)
+                    .s(if ok { &b" OK"[..] } else { &b" BAD"[..] }).s(b" us=").u(us).s(b"\n");
+            }
+        }
+        out.s(b"zbench check zlib ok=").u(good[0] as u64).s(b" bad=").u(bad[0] as u64)
+            .s(b" raw_deflate ok=").u(good[1] as u64).s(b" bad=").u(bad[1] as u64).s(b"\n");
+        let kind = if good[0] >= good[1] { 0 } else { 1 };
+        let usable: [usize; 64] = core::array::from_fn(|i| i);
+        let pick: &[usize] = &usable[..nblocks];
+        let usable_blocks = || pick.iter().map(|&i| &blocks[i]).filter(|b| b.kind == kind);
+        if usable_blocks().next().is_none() || (good[0] == 0 && good[1] == 0) {
+            out.s(b"zbench: no block inflated right; no speed test\n");
+        } else {
+            // 2. One request at a time for ZBENCH_NS.
+            let (mut raw, mut stored, mut reqs, mut errs) = (0u64, 0u64, 0u64, 0u64);
+            let t0 = monotonic_ns();
+            'sync: loop {
+                for b in usable_blocks() {
+                    let (rc, olen, status, _) = one(b, outs);
+                    if rc != 0 || status != 0 { errs += 1 } else { raw += olen as u64; stored += b.stored as u64 }
+                    reqs += 1;
+                    if monotonic_ns() - t0 >= ZBENCH_NS || errs > 16 {
+                        break 'sync;
+                    }
+                }
+            }
+            let ns = (monotonic_ns() - t0).max(1);
+            out.s(b"zbench sync reqs=").u(reqs).s(b" errors=").u(errs)
+                .s(b" out_MBps=").u(raw * 1000 / ns).s(b" in_MBps=").u(stored * 1000 / ns)
+                .s(b" us_per_req=").u(ns / 1000 / reqs.max(1)).s(b"\n");
+
+            // 3. Up to ZBENCH_DEPTH requests in flight for ZBENCH_NS.
+            let mut ids = [u64::MAX; ZBENCH_DEPTH];
+            let mut list = usable_blocks().cycle();
+            let (mut raw, mut reqs, mut errs) = (0u64, 0u64, 0u64);
+            let t0 = monotonic_ns();
+            let mut submit = |slot: usize, ids: &mut [u64; ZBENCH_DEPTH], errs: &mut u64| {
+                let b = list.next().unwrap();
+                let dst = unsafe { outs.add(slot * 0x10000) };
+                let mut id = 0u64;
+                let dst_len = (b.raw + 0x7ff) & !0x7ff;
+                if unsafe { inflate(file.add(b.off).cast(), b.stored, dst.cast(), dst_len, &mut id) } == 0 {
+                    ids[slot] = id;
+                } else {
+                    ids[slot] = u64::MAX;
+                    *errs += 1;
+                }
+            };
+            for slot in 0..ZBENCH_DEPTH {
+                submit(slot, &mut ids, &mut errs);
+            }
+            let mut in_flight = ids.iter().filter(|&&id| id != u64::MAX).count();
+            while in_flight > 0 {
+                let mut done = 0u64;
+                let mut timeout = 2_000_000u32;
+                if unsafe { wait(&mut done, &mut timeout) } != 0 {
+                    errs += 1;
+                    break;
+                }
+                let (mut olen, mut status) = (0u32, 0 as c_int);
+                let rc = unsafe { result(done, &mut olen, &mut status) };
+                if rc != 0 || status != 0 { errs += 1 } else { raw += olen as u64 }
+                reqs += 1;
+                in_flight -= 1;
+                let Some(slot) = ids.iter().position(|&id| id == done) else { continue };
+                ids[slot] = u64::MAX;
+                if monotonic_ns() - t0 < ZBENCH_NS && errs <= 16 {
+                    submit(slot, &mut ids, &mut errs);
+                    if ids[slot] != u64::MAX {
+                        in_flight += 1;
+                    }
+                }
+            }
+            let ns = (monotonic_ns() - t0).max(1);
+            out.s(b"zbench depth=").u(ZBENCH_DEPTH as u64).s(b" reqs=").u(reqs).s(b" errors=").u(errs)
+                .s(b" out_MBps=").u(raw * 1000 / ns).s(b" us_per_req=").u(ns / 1000 / reqs.max(1)).s(b"\n");
+        }
+        if ours {
+            let rc = unsafe { fin() };
+            out.s(b"zbench finalize rc=0x").x(rc as u32).s(b"\n");
+        }
+        unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+    }
+
     unsafe fn serve(listener: c_int, start_ns: u64) -> ! {
         loop {
             let client = unsafe { accept(listener, core::ptr::null_mut(), core::ptr::null_mut()) };
@@ -1564,7 +1839,9 @@ mod mem_report {
             let (text, metrics) = unsafe { &mut *core::ptr::addr_of_mut!(BUFS) };
             text.len = 0;
             metrics.len = 0;
-            if n > 0 && req[..n as usize].starts_with(b"GET /bench") {
+            if n > 0 && req[..n as usize].starts_with(b"GET /zbench") {
+                unsafe { zbench(metrics) };
+            } else if n > 0 && req[..n as usize].starts_with(b"GET /bench") {
                 unsafe { bench(&req[..n as usize], metrics) };
             } else if n > 0 && req[..n as usize].starts_with(b"GET /set") {
                 unsafe { set(&req[..n as usize], metrics) };

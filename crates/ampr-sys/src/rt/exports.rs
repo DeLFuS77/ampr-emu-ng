@@ -1620,7 +1620,20 @@ mod mem_report {
         Some(n)
     }
 
-    unsafe fn zbench(out: &mut Text) {
+    unsafe fn zbench(req: &[u8], out: &mut Text) {
+        // `prx=`: libSceZlib's path as the game sees it (its sandbox's
+        // <random>/common/lib), percent-decoded; ZLIB_PRX without it.
+        let mut prx = [0u8; 256];
+        let q = bench_args::query(bench_args::target(req));
+        match bench_args::param(q, b"prx").map(|raw| bench_args::url_decode(raw, &mut prx)) {
+            Some(Some(n)) if n > 0 && prx[0] == b'/' && n < prx.len() => prx[n] = 0,
+            Some(_) => {
+                out.s(b"zbench: prx= must be an absolute path
+");
+                return;
+            }
+            None => prx[..ZLIB_PRX.len()].copy_from_slice(ZLIB_PRX),
+        }
         let t_load = monotonic_ns();
         // Three scratch buffers: the file (1 MiB), the outputs, and the
         // library's work memory, as large as the index ledger gives (1 MiB
@@ -1688,7 +1701,7 @@ mod mem_report {
         }
         let load: LoadStartFn = unsafe { core::mem::transmute(load) };
         let lib = unsafe {
-            load(ZLIB_PRX.as_ptr().cast(), 0, core::ptr::null(), 0, core::ptr::null_mut(), core::ptr::null_mut())
+            load(prx.as_ptr().cast(), 0, core::ptr::null(), 0, core::ptr::null_mut(), core::ptr::null_mut())
         };
         out.s(b"zbench load libSceZlib handle=0x").x(lib as u32).s(b" in_us=").u((monotonic_ns() - t_load) / 1000).s(b"\n");
         let f = unsafe {
@@ -1858,7 +1871,7 @@ mod mem_report {
             text.len = 0;
             metrics.len = 0;
             if n > 0 && req[..n as usize].starts_with(b"GET /zbench") {
-                unsafe { zbench(metrics) };
+                unsafe { zbench(&req[..n as usize], metrics) };
             } else if n > 0 && req[..n as usize].starts_with(b"GET /bench") {
                 unsafe { bench(&req[..n as usize], metrics) };
             } else if n > 0 && req[..n as usize].starts_with(b"GET /set") {

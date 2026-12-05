@@ -1622,19 +1622,37 @@ mod mem_report {
 
     unsafe fn zbench(out: &mut Text) {
         let t_load = monotonic_ns();
-        // The file: at most 4 MiB, into one scratch buffer with the outputs.
-        let file_cap = 4 * MIB;
+        // Three scratch buffers: the file (1 MiB), the outputs, and the
+        // library's work memory, as large as the index ledger gives (1 MiB
+        // down to 64 KiB).
+        let file_cap = MIB;
         let out_bytes = ZBENCH_DEPTH * 0x10000;
-        let work_bytes = MIB;
-        let total = file_cap + out_bytes + work_bytes;
-        let buf = unsafe { index_scratch_alloc(total, 16 * KIB, c"zbench".as_ptr()) } as *mut u8;
-        if buf.is_null() {
-            out.s(b"zbench: buffer alloc failed\n");
+        let tag = c"zbench".as_ptr();
+        let buf = unsafe { index_scratch_alloc(file_cap, 16 * KIB, tag) } as *mut u8;
+        let outs = unsafe { index_scratch_alloc(out_bytes, 16 * KIB, tag) } as *mut u8;
+        let mut work_bytes = MIB;
+        let mut work = core::ptr::null_mut::<u8>();
+        while work.is_null() && work_bytes >= 64 * KIB {
+            work = unsafe { index_scratch_alloc(work_bytes, 16 * KIB, tag) } as *mut u8;
+            if work.is_null() {
+                work_bytes /= 2;
+            }
+        }
+        let free_all = || unsafe {
+            for p in [buf, outs, work] {
+                if !p.is_null() {
+                    index_free(p.cast(), tag);
+                }
+            }
+        };
+        if buf.is_null() || outs.is_null() || work.is_null() {
+            out.s(b"zbench: buffer alloc failed file=").u(!buf.is_null() as u64)
+                .s(b" outs=").u(!outs.is_null() as u64).s(b" work=").u(!work.is_null() as u64).s(b"\n");
+            free_all();
             return;
         }
+        out.s(b"zbench work_bytes=").u(work_bytes as u64).s(b"\n");
         let file = buf;
-        let outs = unsafe { buf.add(file_cap) };
-        let work = unsafe { buf.add(file_cap + out_bytes) };
         let fd = unsafe { real_posix_open(ZBENCH_PATH.as_ptr().cast(), 0, 0) };
         let mut len = 0usize;
         if fd >= 0 {
@@ -1656,7 +1674,7 @@ mod mem_report {
         let mut blocks: [ZBlock; 64] = core::array::from_fn(|_| ZBlock { kind: 0, raw: 0, stored: 0, crc: 0, off: 0 });
         let Some(nblocks) = zbench_parse(bytes, &mut blocks).filter(|&n| n > 0) else {
             out.s(b"zbench: no test blocks (").u(len as u64).s(b" bytes read)\n");
-            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            free_all();
             return;
         };
         out.s(b"zbench blocks=").u(nblocks as u64).s(b" file_bytes=").u(len as u64).s(b"\n");
@@ -1665,7 +1683,7 @@ mod mem_report {
         let load = unsafe { sym(0x2001, b"sceKernelLoadStartModule\0") };
         if load.is_null() {
             out.s(b"zbench: no sceKernelLoadStartModule\n");
-            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            free_all();
             return;
         }
         let load: LoadStartFn = unsafe { core::mem::transmute(load) };
@@ -1684,7 +1702,7 @@ mod mem_report {
         };
         if lib < 0 || f.iter().any(|p| p.is_null()) {
             out.s(b"zbench: libSceZlib symbols missing\n");
-            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            free_all();
             return;
         }
         let (init, fin, inflate, wait, result): (ZInitFn, ZFinFn, ZInflateFn, ZWaitFn, ZResultFn) = unsafe {
@@ -1701,7 +1719,7 @@ mod mem_report {
         // 0x81120033: already initialized (by the game): use it, do not finalize.
         let ours = rc == 0;
         if rc != 0 && rc as u32 != 0x8112_0033 {
-            unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+            free_all();
             return;
         }
 
@@ -1822,7 +1840,7 @@ mod mem_report {
             let rc = unsafe { fin() };
             out.s(b"zbench finalize rc=0x").x(rc as u32).s(b"\n");
         }
-        unsafe { index_free(buf.cast(), c"zbench".as_ptr()) };
+        free_all();
     }
 
     unsafe fn serve(listener: c_int, start_ns: u64) -> ! {

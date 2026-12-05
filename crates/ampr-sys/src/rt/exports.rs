@@ -1704,16 +1704,53 @@ mod mem_report {
             load(prx.as_ptr().cast(), 0, core::ptr::null(), 0, core::ptr::null_mut(), core::ptr::null_mut())
         };
         out.s(b"zbench load libSceZlib handle=0x").x(lib as u32).s(b" in_us=").u((monotonic_ns() - t_load) / 1000).s(b"\n");
-        let f = unsafe {
-            [
-                sym(lib, b"m1YErdIXCp4\0"),
-                sym(lib, b"6na+Sa-B83w\0"),
-                sym(lib, b"TLar1HULv1Q\0"),
-                sym(lib, b"uB8VlDD4e0s\0"),
-                sym(lib, b"2eDcGHC0YaM\0"),
-            ]
+        // Each export by NID, then by name, then (13.60's libSceZlib.sprx,
+        // 67,908 bytes) at its offset from the text segment, only where that
+        // address starts with `push rbp; mov rbp, rsp`.
+        let names: [(&[u8], &[u8], usize); 5] = [
+            (b"m1YErdIXCp4\0", b"sceZlibInitialize\0", 0xd0),
+            (b"6na+Sa-B83w\0", b"sceZlibFinalize\0", 0x270),
+            (b"TLar1HULv1Q\0", b"sceZlibInflate\0", 0x330),
+            (b"uB8VlDD4e0s\0", b"sceZlibWaitForDone\0", 0x470),
+            (b"2eDcGHC0YaM\0", b"sceZlibGetResult\0", 0x500),
+        ];
+        let base = {
+            type InfoFn = unsafe extern "C" fn(c_int, *mut u8) -> c_int;
+            let info = unsafe { crate::rt::sys::resolve_kernel::<InfoFn>(c"sceKernelGetModuleInfo") };
+            let mut mi = [0u8; 0x160];
+            mi[..8].copy_from_slice(&0x160u64.to_ne_bytes());
+            match info {
+                Some(info) if lib >= 0 && unsafe { info(lib, mi.as_mut_ptr()) } == 0 => {
+                    u64::from_ne_bytes(mi[0x108..0x110].try_into().unwrap_or([0; 8])) as usize
+                }
+                _ => 0,
+            }
         };
-        if lib < 0 || f.iter().any(|p| p.is_null()) {
+        out.s(b"zbench text_base=0x").x((base >> 32) as u32).x(base as u32).s(b"\n");
+        let mut f = [core::ptr::null_mut::<c_void>(); 5];
+        for (slot, &(nid, name, off)) in f.iter_mut().zip(names.iter()) {
+            let mut how: &[u8] = b"nid";
+            let mut p = if lib >= 0 { unsafe { sym(lib, nid) } } else { core::ptr::null_mut() };
+            if p.is_null() && lib >= 0 {
+                how = b"name";
+                p = unsafe { sym(lib, name) };
+            }
+            if p.is_null() && base != 0 {
+                let at = (base + off) as *const u8;
+                let head = unsafe { core::slice::from_raw_parts(at, 4) };
+                if head == [0x55, 0x48, 0x89, 0xe5] {
+                    how = b"offset";
+                    p = at as *mut c_void;
+                }
+            }
+            out.s(b"zbench sym ")
+                .s(&name[..name.len() - 1])
+                .s(b" ")
+                .s(if p.is_null() { &b"MISSING"[..] } else { how })
+                .s(b"\n");
+            *slot = p;
+        }
+        if f.iter().any(|p| p.is_null()) {
             out.s(b"zbench: libSceZlib symbols missing\n");
             free_all();
             return;

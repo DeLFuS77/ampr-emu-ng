@@ -1700,14 +1700,21 @@ mod mem_report {
             let _ = munmap(dm_addr, dm_len);
             let _ = release_dm(dm_phys, dm_len);
         };
+        // [file][work][src][outs]. With `wide=1` Initialize gets work, src
+        // and outs as one range, in case the device only reaches memory
+        // handed to it there.
         let file = dm_addr as *mut u8;
-        let (src, outs, work) = unsafe {
-            let src = file.add(file_cap);
-            let outs = src.add(src_cap);
-            (src, outs, outs.add(out_bytes))
-        };
         let work_bytes = dm_len - file_cap - src_cap - out_bytes;
-        out.s(b"zbench work_bytes=").u(work_bytes as u64).s(b"\n");
+        let (work, src, outs) = unsafe {
+            let work = file.add(file_cap);
+            let src = work.add(work_bytes);
+            (work, src, src.add(src_cap))
+        };
+        let init_bytes = if num(b"wide", 0) == 1 { dm_len - file_cap } else { work_bytes };
+        out.s(b"zbench work_bytes=").u(work_bytes as u64).s(b" init_bytes=").u(init_bytes as u64).s(b"\n");
+        let nz_of = |p: *const u8, n: usize| {
+            unsafe { core::slice::from_raw_parts(p, n) }.iter().filter(|&&c| c != 0).count() as u64
+        };
         let fd = unsafe { real_posix_open(path.as_ptr().cast(), 0, 0) };
         let mut len = 0usize;
         if fd >= 0 {
@@ -1820,8 +1827,9 @@ mod mem_report {
                 core::mem::transmute(f[4]),
             )
         };
-        let rc = unsafe { init(work.cast(), work_bytes) };
-        out.s(b"zbench init rc=").x(rc as u32).s(b"\n");
+        let src_crc = ampr_format::crc32_seeded(unsafe { core::slice::from_raw_parts(src, src_used) }, 0);
+        let rc = unsafe { init(work.cast(), init_bytes) };
+        out.s(b"zbench init rc=").x(rc as u32).s(b" work_nz=").u(nz_of(work, work_bytes)).s(b"\n");
         // 0x81120033: already initialized (by the game): use it, do not finalize.
         let ours = rc == 0;
         if rc != 0 && rc as u32 != 0x8112_0033 {
@@ -1917,7 +1925,9 @@ mod mem_report {
                 out.s(b"\n");
             }
         }
-        out.s(b"zbench check ok=").u(good).s(b" bad=").u(bad).s(b"\n");
+        let src_now = ampr_format::crc32_seeded(unsafe { core::slice::from_raw_parts(src, src_used) }, 0);
+        out.s(b"zbench check ok=").u(good).s(b" bad=").u(bad).s(b" work_nz=").u(nz_of(work, work_bytes))
+            .s(b" src_intact=").u((src_now == src_crc) as u64).s(b"\n");
 
         // 2. The first block the device took, at offsets from a 4 KiB
         // boundary: which source alignments it takes.

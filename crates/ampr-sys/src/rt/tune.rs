@@ -94,6 +94,7 @@ const WORKER_STACK_KIB: usize = 16;
 const CACHE_PROTECT_HITS: usize = 17;
 const CACHE_PROTECT_PCT: usize = 18;
 const LANE_EOP_OVERLAP: usize = 19;
+const AHEAD_KIB: usize = 20;
 
 // ---- runtime thread lifetime (rt/thread_hooks.rs) ----
 // Release values; the debug knobs of the same names default to them.
@@ -136,12 +137,15 @@ const READ_LIMIT_MAX_KIB: u32 = 16 * 1024;
 
 /// `decoded_mib` default: the Cache cap in MiB rounded up (136 in the debug
 /// pool), so the default cache is cut to the whole cap, as in release.
+/// `ahead_kib`: off by default; at most the 2 MiB io window.
+const AHEAD_KIB_DEFAULT: u32 = 0;
+const AHEAD_KIB_MAX: u32 = 2048;
 const DECODED_MIB_DEFAULT: u32 = AMPR_EMU_PACK_DECODED_CACHE_BYTES.div_ceil(MIB) as u32;
 
 /// Cache size: 0 turns the decoded cache off (reads bypass it); otherwise it is
 /// cut to the room under the Cache cap, and off when that leaves less than the
 /// smaller of the knob and 16 MiB (pack/manifest.rs `cache_region`).
-pub(crate) static KNOBS: [Knob; 20] = [
+pub(crate) static KNOBS: [Knob; 21] = [
     knob("decoded_mib", false, 0, 512, DECODED_MIB_DEFAULT),
     knob(
         "workers",
@@ -210,6 +214,7 @@ pub(crate) static KNOBS: [Knob; 20] = [
     knob("cache_protect_hits", true, 0, 255, CACHE_PROTECT_HITS_DEFAULT),
     knob("cache_protect_pct", true, 0, 100, CACHE_PROTECT_PCT_DEFAULT),
     knob("lane_eop_overlap", true, 0, 1, 1),
+    knob("ahead_kib", true, 0, AHEAD_KIB_MAX, AHEAD_KIB_DEFAULT),
 ];
 
 fn get(i: usize) -> u32 {
@@ -288,6 +293,20 @@ pub(crate) fn thread_budget() -> u32 {
 /// while the head has only completion commands left. On in release; the
 /// debug build reads `lane_eop_overlap` (default 1).
 #[inline(always)]
+/// Read-ahead of a zstd or p5z read, in KiB: a disk read that reaches the
+/// end of what the game asked for goes on over the file's next chunks while
+/// they follow on disk and are not cached, up to this many stored bytes, and
+/// those chunks are decoded into the cache (pack/virtual_read.rs
+/// `prepare_exact_task_window`, `decode_ahead_chunks`). For a title whose
+/// disk answers few reads a second, so fewer, larger reads serve more bytes.
+/// 0 (the default): off, as before.
+pub(crate) fn ahead_bytes() -> u64 {
+    if ON {
+        get(AHEAD_KIB) as u64 * 1024
+    } else {
+        AHEAD_KIB_DEFAULT as u64 * 1024
+    }
+}
 pub(crate) fn lane_eop_overlap() -> bool {
     if ON {
         get(LANE_EOP_OVERLAP) != 0

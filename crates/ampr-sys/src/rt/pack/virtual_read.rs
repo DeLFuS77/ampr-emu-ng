@@ -502,7 +502,8 @@ pub(crate) unsafe fn advance_virtual_read_aio(
 
             if !pipeline_window_contains(pipeline, &chunk) {
                 if let Some(step) = prepare_exact_task_window(
-                    state, pipeline, file_ptr, offset, length, &chunk, error_out,
+                    state, pipeline, file_ptr, offset, length, logical_size, file_flags, &chunk,
+                    error_out,
                 ) {
                     return step;
                 }
@@ -521,6 +522,11 @@ pub(crate) unsafe fn advance_virtual_read_aio(
                 continue;
             }
             pipeline.task_index += 1;
+        }
+        if pipeline.io_window_valid && crate::rt::tune::ahead_bytes() != 0 {
+            decode_ahead_chunks(
+                state, worker, pipeline, file_ptr, offset, length, logical_size, file_flags,
+            );
         }
         pipeline.io_window_valid = false;
         pipeline.io_window_data = null();
@@ -681,6 +687,8 @@ unsafe fn prepare_exact_task_window(
     file: *const u8,
     logical_offset: u64,
     logical_length: u64,
+    file_size: u64,
+    file_flags: u32,
     chunk: &AmprPackChunkView,
     error_out: *mut c_int,
 ) -> Option<PipelineStep> {
@@ -711,6 +719,25 @@ unsafe fn prepare_exact_task_window(
             })
             .take_while(|next| next.pack_id == chunk.pack_id && !cache_holds_chunk(next))
             .map(|next| (next.offset, next.stored_size as u64));
+        // Read-ahead: the run goes on over the file's chunks after the read,
+        // within the knob's stored bytes. A run that stopped short of the
+        // read's end stops at them too: they do not follow it on disk.
+        let ahead = ahead_chunks(
+            state,
+            file,
+            logical_offset,
+            logical_length,
+            file_size,
+            file_flags,
+            pipeline.task_count,
+        )
+        .take_while(|next| next.pack_id == chunk.pack_id && !cache_holds_chunk(next))
+        .scan(0u64, |taken, next| {
+            *taken += next.stored_size as u64;
+            (*taken <= crate::rt::tune::ahead_bytes()).then_some(next)
+        })
+        .map(|next| (next.offset, next.stored_size as u64));
+        let next = next.chain(ahead);
         let Some((end, _)) = ampr_format::run::exact_run_end(
             begin,
             chunk.stored_size as u64,
@@ -737,6 +764,128 @@ unsafe fn prepare_exact_task_window(
             return Some(fail_virtual_read(pipeline, prepare_error, error_out));
         }
         None
+    }
+}
+
+/// The file's chunks after a read of `[logical_offset, + logical_length)`, in
+/// order, for read-ahead (tune `ahead_kib`): none when it is off, outside
+/// zstd and p5z mode, for a streaming file or at the file's end. The tasks of
+/// the read stretched to the file's end are the read's own tasks followed by
+/// the next chunks; a first one that is the read's last chunk again is
+/// skipped.
+#[allow(clippy::too_many_arguments)]
+unsafe fn ahead_chunks(
+    state: *mut PackState,
+    file: *const u8,
+    logical_offset: u64,
+    logical_length: u64,
+    file_size: u64,
+    file_flags: u32,
+    task_count: usize,
+) -> impl Iterator<Item = AmprPackChunkView> {
+    let on = crate::rt::tune::ahead_bytes() != 0
+        && zstd_mode()
+        && file_flags & AMPR_PACK_FILE_STREAMING == 0
+        && task_count != 0
+        && logical_offset.saturating_add(logical_length) < file_size;
+    let stretched = file_size.saturating_sub(logical_offset).min(u32::MAX as u64);
+    let chunk_count = unsafe { pack_chunk_count(state) };
+    let make = move |task_index: usize| {
+        let mut task = AmprPackBlockReadTask::default();
+        (unsafe {
+            ampr_pack_core_make_task(
+                &(*state).core_view,
+                file,
+                logical_offset,
+                stretched,
+                task_index,
+                &mut task,
+            )
+        } == AMPR_PACK_CORE_OK
+            && (task.chunk_index as u64) < chunk_count)
+            .then_some(task.chunk)
+    };
+    let last = if on { make(task_count - 1) } else { None };
+    let first = if on && last.is_some() { task_count } else { usize::MAX };
+    (first..usize::MAX)
+        .map_while(make)
+        .skip_while(move |next| {
+            last.is_some_and(|l| l.pack_id == next.pack_id && l.offset == next.offset)
+        })
+        .take_while(|next| next.flags & AMPR_PACK_CHUNK_STREAMING == 0)
+}
+
+/// Read-ahead (tune `ahead_kib`): decodes into the decoded cache the chunks
+/// after the read that its last disk read brought along, while the window
+/// holds them. Admitted as a partial read would be (no second touch), so a
+/// chunk read once ahead stays until the game asks for it or the cache
+/// turns over. A chunk cached or loading by then is left alone; a decode
+/// error publishes the entry failed, as a game read's would, and stops.
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_ahead_chunks(
+    state: *mut PackState,
+    worker: &mut WorkerContext,
+    pipeline: &mut ReadPipelineContext,
+    file: *const u8,
+    logical_offset: u64,
+    logical_length: u64,
+    file_size: u64,
+    file_flags: u32,
+) {
+    unsafe {
+        let chunks = ahead_chunks(
+            state,
+            file,
+            logical_offset,
+            logical_length,
+            file_size,
+            file_flags,
+            pipeline.task_count,
+        );
+        let mut requeue = false;
+        for chunk in chunks {
+            if !pipeline_window_contains(pipeline, &chunk) {
+                break;
+            }
+            stats::add(stats::Stat::AheadChunksRead, 1);
+            let mut cache = cache_acquire(&chunk, file_flags, false, false);
+            match cache.kind {
+                CacheAcquireKind::Load => {}
+                CacheAcquireKind::Ready => {
+                    cache_release(&mut cache.lease);
+                    continue;
+                }
+                CacheAcquireKind::Pending | CacheAcquireKind::Failed => continue,
+                // No cache, or no room: nothing to keep the chunk in.
+                CacheAcquireKind::Bypass => break,
+            }
+            let raw_length = chunk.raw_size as usize;
+            let decode_start = stats::now();
+            let rc =
+                decode_pipeline_chunk(worker, &chunk, cache.lease.data, pipeline, 0, raw_length);
+            stats::add(stats::Stat::Decodes, 1);
+            stats::add(stats::Stat::DecodeNs, stats::since(decode_start));
+            if rc == 0 {
+                stats::add(stats::Stat::DecodedBytes, raw_length as u64);
+                stats::add(stats::Stat::AheadChunksDecoded, 1);
+            } else {
+                stats::add(stats::Stat::DecodeErrors, 1);
+            }
+            requeue |= cache_publish_and_release(&mut cache.lease, rc);
+            if rc != 0 {
+                break;
+            }
+        }
+        if requeue {
+            // Game reads parked on one of these chunks: requeue them now.
+            let g = PACK_M.lock();
+            let queued = super::worker::requeue_cache_waiters_locked(state);
+            if queued != 0 {
+                let single = super::worker::single_wake_locked(state, queued);
+                drop(g);
+                super::worker::wake_queue_workers(single);
+            }
+        }
     }
 }
 

@@ -264,8 +264,8 @@ rewrites the file and lists every knob, so a knob set in one run stays
 set for every later launch of any title until the file is deleted. Live knobs (pread pool switches,
 reactor issue limits, thread budget,
 `spin_us`, `regrow_s`, `pread_wake_all`, `cache_protect_hits`,
-`cache_protect_pct`, `lane_eop_overlap`) apply from the next read or reactor
-pass. `spin_us` (0..=200, release 100) is read at each idle wait of a pack
+`cache_protect_pct`, `lane_eop_overlap`, `ahead_kib`) apply from the next read or reactor
+pass. `ahead_kib` (0..=2048, release 0) is read-ahead in zstd and p5z mode: a disk read that reaches the end of a game read goes on over the file's next chunks, up to that many stored KiB, and decodes them into the cache; `ahead_chunks_read` and `ahead_chunks_decoded` count them. Compare game wait per read, disk reads and `cache_miss_first` with it off and on. `spin_us` (0..=200, release 100) is read at each idle wait of a pack
 worker and pread pool thread, so `/set?spin_us=50` or `100`
 takes effect at once; compare game wait per read and `pread_wakeups_idle`
 before and after. Grown runtime threads stay until a failed game thread

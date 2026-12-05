@@ -51,6 +51,11 @@ stats! {
     /// was there (rt/pack/caches.rs `cache_acquire`): what a bigger entry
     /// cap would save. Nonzero only for a title of small chunks.
     CacheCapEvictions = "cache_cap_evictions",
+    /// Read-ahead (tune `ahead_kib`): chunks past a game read added to its
+    /// disk read, and those decoded into the cache (the rest were cached or
+    /// loading by then, or not admitted).
+    AheadChunksRead = "ahead_chunks_read",
+    AheadChunksDecoded = "ahead_chunks_decoded",
     /// Reactor active reads (the game's APR read commands): submit->observed
     /// latency, polls per read, and the gap between the last "not done" poll
     /// and the "done" poll (how late a completion was noticed, upper bound).

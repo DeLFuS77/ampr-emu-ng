@@ -94,6 +94,7 @@ const WORKER_STACK_KIB: usize = 16;
 const CACHE_PROTECT_HITS: usize = 17;
 const CACHE_PROTECT_PCT: usize = 18;
 const LANE_EOP_OVERLAP: usize = 19;
+const SPLIT: usize = 20;
 
 // ---- runtime thread lifetime (rt/thread_hooks.rs) ----
 // Release values; the debug knobs of the same names default to them.
@@ -141,7 +142,7 @@ const DECODED_MIB_DEFAULT: u32 = AMPR_EMU_PACK_DECODED_CACHE_BYTES.div_ceil(MIB)
 /// Cache size: 0 turns the decoded cache off (reads bypass it); otherwise it is
 /// cut to the room under the Cache cap, and off when that leaves less than the
 /// smaller of the knob and 16 MiB (pack/manifest.rs `cache_region`).
-pub(crate) static KNOBS: [Knob; 20] = [
+pub(crate) static KNOBS: [Knob; 21] = [
     knob("decoded_mib", false, 0, 512, DECODED_MIB_DEFAULT),
     knob(
         "workers",
@@ -210,6 +211,7 @@ pub(crate) static KNOBS: [Knob; 20] = [
     knob("cache_protect_hits", true, 0, 255, CACHE_PROTECT_HITS_DEFAULT),
     knob("cache_protect_pct", true, 0, 100, CACHE_PROTECT_PCT_DEFAULT),
     knob("lane_eop_overlap", true, 0, 1, 1),
+    knob("split", true, 0, 1, 1),
 ];
 
 fn get(i: usize) -> u32 {
@@ -291,6 +293,19 @@ pub(crate) fn thread_budget() -> u32 {
 pub(crate) fn lane_eop_overlap() -> bool {
     if ON {
         get(LANE_EOP_OVERLAP) != 0
+    } else {
+        true
+    }
+}
+/// 1: a packed read spanning several chunks splits into per-chunk child jobs
+/// (pack/pack_split.rs) so workers decode its chunks in parallel; 0: it
+/// stays one job, whose adjacent uncached chunks are one disk read
+/// (pack/virtual_read.rs `prepare_exact_task_window`). On in release; the
+/// debug build reads `split` (default 1). For a title whose disk answers
+/// few reads a second, where each child's own read adds to the queue.
+pub(crate) fn split() -> bool {
+    if ON {
+        get(SPLIT) != 0
     } else {
         true
     }
@@ -670,6 +685,7 @@ pub(crate) mod tests {
             (DECODED_MIB, DECODED_MIB_DEFAULT),
             (WORKERS, AMPR_EMU_PACK_WORKERS),
             (PIPELINES, RELEASE_PIPELINES),
+            (SPLIT, 1),
         ];
         for (i, v) in defaults {
             assert_eq!(knob_value(i), v, "{}", KNOBS[i].name);
@@ -702,6 +718,12 @@ pub(crate) mod tests {
             assert_eq!((workers(), pipelines()), (3, 5));
             assert_eq!(decoded_bytes(), 0);
         }
+        assert_eq!(knob_value(SPLIT), 1);
+        assert!(split());
+        assert_eq!(apply(b"split=2"), Err(&b"split=2"[..]));
+        assert_eq!(apply(b"split=0"), Ok(()));
+        assert_eq!(knob_value(SPLIT), 0);
+        assert_eq!(split(), !ON);
         for (i, v) in defaults {
             KNOBS[i].v.store(v, Relaxed);
         }

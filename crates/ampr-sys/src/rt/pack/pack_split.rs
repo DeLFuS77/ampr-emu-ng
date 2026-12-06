@@ -157,6 +157,9 @@ pub(crate) unsafe fn split_virtual_read_locked(
     reserve: usize,
     children: &mut [u32; SPLIT_MAX_CHILDREN],
 ) -> Option<(u32, usize)> {
+    if !super::super::tune::split() {
+        return None;
+    }
     let req = (*state).virtual_aio[first as usize].request;
     if req.result.is_null() || req.buf.is_null() {
         return None;

@@ -264,8 +264,8 @@ rewrites the file and lists every knob, so a knob set in one run stays
 set for every later launch of any title until the file is deleted. Live knobs (pread pool switches,
 reactor issue limits, thread budget,
 `spin_us`, `regrow_s`, `pread_wake_all`, `cache_protect_hits`,
-`cache_protect_pct`, `lane_eop_overlap`) apply from the next read or reactor
-pass. `spin_us` (0..=200, release 100) is read at each idle wait of a pack
+`cache_protect_pct`, `lane_eop_overlap`, `split`) apply from the next read or reactor
+pass. `split` (0..=1, release 1): 0 keeps a packed read that spans several chunks as one job instead of per-chunk children (`rt/pack/pack_split.rs`), so its adjacent uncached chunks are one disk read; compare game wait per read, `pack_disk_reads` and `pack_split_reads` with it on and off. `spin_us` (0..=200, release 100) is read at each idle wait of a pack
 worker and pread pool thread, so `/set?spin_us=50` or `100`
 takes effect at once; compare game wait per read and `pread_wakeups_idle`
 before and after. Grown runtime threads stay until a failed game thread

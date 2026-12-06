@@ -108,12 +108,12 @@ AMPR_MEM_REPORT ?= 0
 # did (a title had 42 MiB of direct memory free during play), and flexible
 # memory had 0-28 MiB free in another title (debug /metrics flex_* and the
 # former direct memory lines).
-AMPR_INTERNAL_POOL_SIZE ?= 0x9030000
+AMPR_INTERNAL_POOL_SIZE ?= 0xB830000
 # Debug build pool (passed to it as AMPR_INTERNAL_POOL_SIZE by `dist`):
 # T minus the debug non-pool part, 142.80 MiB, the same fixed caps as
 # release and a cache 1.39 MiB smaller; host tests build with it
 # (rt/runtime_memory.rs `DEFAULT_POOL_SIZE`).
-AMPR_DEBUG_POOL_SIZE ?= 0x8ECC000
+AMPR_DEBUG_POOL_SIZE ?= 0xB6CC000
 # Pread pool threads: at most 8 (tune::RELEASE_PREAD_THREADS; 6 before
 # lane EOP overlap, which queues the pool: DESIGN.md), grown by
 # backlog and kept until pressure mode gives them back, within the
@@ -151,7 +151,10 @@ AMPR_PACK_WORKERS ?= 4
 # pipeline count (rt/pack/worker.rs `buffer_split`). 12: a
 # zstd title used at most 9-10 of 16, and 12 vs 16 gave 312 vs 315 us game
 # wait per read; at 6 it used all 6, 333 vs 345 us at 16 (debug /metrics).
-AMPR_PACK_PIPELINES ?= 12
+# Test branch ng-lectura-agrupada: 32 slots, and both pools 40 MiB larger for
+# their 2 MiB windows (32 x 2 MiB against 12 x 2 MiB), so the debug
+# `pipelines` knob can go past 12 without shrinking the decoded cache.
+AMPR_PACK_PIPELINES ?= 32
 # Every pack format (zstd, LZ4, pkg), titles with packs only:
 # libkernel internal-entry hooks that route through the index, bit i = hook
 # id 84 + i (rt/sys.rs: _open .. sceKernelFcntl, 12 bits). The measurements
